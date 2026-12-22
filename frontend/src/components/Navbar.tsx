@@ -1,9 +1,18 @@
-import React, { useState } from 'react';
-import { Link } from 'react-router-dom';
+import { useState } from 'react';
+import { Link, useNavigate } from 'react-router-dom';
+import { setAuthToken, useAuthToken } from "../services/auth";
 import { Menu, X } from 'lucide-react';
 
 const Navbar = () => {
   const [isOpen, setIsOpen] = useState(false);
+  const token = useAuthToken();
+  const navigate = useNavigate();
+
+  const logout = () => {
+    setAuthToken(null);
+    setIsOpen(false);
+    navigate("/login", { replace: true });
+  };
 
   return (
     <nav className="bg-black text-white px-4 py-3 shadow-md fixed w-full z-50 top-0 left-0 transition-all duration-300">
@@ -27,8 +36,14 @@ const Navbar = () => {
           <Link to="/" className="hover:text-purple-400 transition duration-200">Home</Link>
           <Link to="/interrogation" className="hover:text-purple-400 transition duration-200">Interrogation</Link>
           <Link to="/results" className="hover:text-purple-400 transition duration-200">Results</Link>
-          <Link to="/login" className="hover:text-purple-400 transition duration-200">Login</Link>
-          <Link to="/signup" className="hover:text-purple-400 transition duration-200">Sign Up</Link>
+          {token ? (
+            <button onClick={logout} className="hover:text-purple-400 transition duration-200">Log Out</button>
+          ) : (
+            <>
+              <Link to="/login" className="hover:text-purple-400 transition duration-200">Login</Link>
+              <Link to="/signup" className="hover:text-purple-400 transition duration-200">Sign Up</Link>
+            </>
+          )}
         </div>
       </div>
 
@@ -39,8 +54,14 @@ const Navbar = () => {
         <Link to="/" onClick={() => setIsOpen(false)} className="py-2 transition duration-200">Home</Link>
         <Link to="/interrogation" onClick={() => setIsOpen(false)} className="py-2 transition duration-200">Interrogation</Link>
         <Link to="/results" onClick={() => setIsOpen(false)} className="py-2 transition duration-200">Results</Link>
-        <Link to="/login" onClick={() => setIsOpen(false)} className="py-2 transition duration-200">Login</Link>
-        <Link to="/signup" onClick={() => setIsOpen(false)} className="py-2 transition duration-200">Sign Up</Link>
+        {token ? (
+          <button onClick={logout} className="py-2 text-left transition duration-200">Log Out</button>
+        ) : (
+          <>
+            <Link to="/login" onClick={() => setIsOpen(false)} className="py-2 transition duration-200">Login</Link>
+            <Link to="/signup" onClick={() => setIsOpen(false)} className="py-2 transition duration-200">Sign Up</Link>
+          </>
+        )}
       </div>
     </nav>
   );

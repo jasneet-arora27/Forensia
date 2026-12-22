@@ -28,7 +28,7 @@ class ReportManager:
             return None
             
         print("Generating session report...")
-        report_gen = ReportGenerator()
+        report_gen = ReportGenerator(self.reports_dir)
         report_file = report_gen.generate_report(session_file)
         if report_file:
             print(f"Report saved to {report_file}")

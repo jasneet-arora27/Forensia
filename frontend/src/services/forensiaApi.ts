@@ -1,3 +1,5 @@
+import { authFetch, getAuthToken } from "./auth";
+
 /**
  * API client for communication with the Forensia backend
  */
@@ -8,7 +10,7 @@ const API_URL = "http://localhost:5000/api";
 // Add a helper function to handle API requests with better error management
 async function apiRequest(url: string, options?: RequestInit) {
   try {
-    const response = await fetch(url, options);
+    const response = await authFetch(url, options);
 
     // Handle HTTP errors
     if (!response.ok) {
@@ -89,7 +91,7 @@ export async function startSession() {
  */
 export async function analyzeFrame(sessionId: string, frameData: string) {
   try {
-    const response = await fetch(`${API_URL}/sessions/${sessionId}/analyze`, {
+    const response = await authFetch(`${API_URL}/sessions/${sessionId}/analyze`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -128,7 +130,7 @@ export async function analyzeFrame(sessionId: string, frameData: string) {
  * Save the current frame analysis
  */
 export async function saveFrame(sessionId: string, analysisData: any) {
-  const response = await fetch(`${API_URL}/sessions/${sessionId}/save-frame`, {
+  const response = await authFetch(`${API_URL}/sessions/${sessionId}/save-frame`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -141,13 +143,13 @@ export async function saveFrame(sessionId: string, analysisData: any) {
 /**
  * End the current session
  */
-export async function endSession(sessionId: string) {
-  const response = await fetch(`${API_URL}/sessions/${sessionId}/end`, {
+export async function endSession(sessionId: string, token = getAuthToken()) {
+  const response = await authFetch(`${API_URL}/sessions/${sessionId}/end`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
     },
-  });
+  }, token);
   return await response.json();
 }
 
@@ -155,7 +157,7 @@ export async function endSession(sessionId: string) {
  * Get all available sessions
  */
 export async function getSessions() {
-  const response = await fetch(`${API_URL}/sessions`);
+  const response = await authFetch(`${API_URL}/sessions`);
   const data = await response.json();
   return data.success ? (data.sessions as SessionInfo[]) : [];
 }
@@ -164,7 +166,7 @@ export async function getSessions() {
  * Get a specific session's data
  */
 export async function getSessionData(sessionId: string) {
-  const response = await fetch(`${API_URL}/sessions/${sessionId}`);
+  const response = await authFetch(`${API_URL}/sessions/${sessionId}`);
   return await response.json();
 }
 
@@ -172,7 +174,7 @@ export async function getSessionData(sessionId: string) {
  * Get all available reports
  */
 export async function getReports() {
-  const response = await fetch(`${API_URL}/reports`);
+  const response = await authFetch(`${API_URL}/reports`);
   const data = await response.json();
   return data.success ? (data.reports as ReportInfo[]) : [];
 }
@@ -181,7 +183,7 @@ export async function getReports() {
  * Get a specific report's data
  */
 export async function getReportData(reportId: string) {
-  const response = await fetch(`${API_URL}/reports/${reportId}`);
+  const response = await authFetch(`${API_URL}/reports/${reportId}`);
   return await response.json();
 }
 
@@ -191,7 +193,7 @@ export async function getReportData(reportId: string) {
  */
 export async function getReportById(reportId: string) {
   try {
-    const response = await fetch(`${API_URL}/reports/${reportId}`);
+    const response = await authFetch(`${API_URL}/reports/${reportId}`);
 
     if (!response.ok) {
       throw new Error(`Error fetching report: ${response.status}`);

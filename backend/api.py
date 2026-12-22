@@ -1,7 +1,10 @@
-from flask import Flask, request, jsonify
+import mediapipe
+from flask import Flask, request, jsonify, g, make_response
 from flask_cors import CORS
 from datetime import datetime
 import time
+import re
+from threading import Lock
 
 from dotenv import load_dotenv
 from functools import wraps
@@ -24,73 +27,108 @@ app = Flask(__name__)
 app.url_map.strict_slashes = False
 CORS(app)  # enable CORS for all routes
 
-# initialize analyzers and managers
-emotion_analyzer = EmotionAnalyzer()
-face_analyzer = FaceAnalyzer()
-gesture_analyzer = GestureAnalyzer()
+# initialize managers; each active session owns its analysis state
+emotion_inference_lock = Lock()
 session_manager = SessionManager()
 report_manager = ReportManager()
 
 # store active sessions
 active_sessions = {}
 
-# load existing sessions from disk
-def load_existing_sessions():
-    session_dir = "session_data"  # Update this path if needed
-    if not os.path.exists(session_dir):
-        os.makedirs(session_dir)
-        
-    loaded_count = 0
-    for filename in os.listdir(session_dir):
-        if filename.startswith("session_") and filename.endswith(".json"):
-            try:
-                session_id = filename.replace("session_", "").replace(".json", "")
-                with open(os.path.join(session_dir, filename), 'r') as f:
-                    session_data = json.load(f)
-                    
-                active_sessions[session_id] = {
-                    "start_time": float(time.mktime(datetime.strptime(
-                        session_data.get("start_time"), 
-                        "%Y-%m-%d %H:%M:%S"
-                    ).timetuple())) if isinstance(session_data.get("start_time"), str) else session_data.get("start_time"),
-                    "frames": session_data.get("frames", []),
-                    "data": session_data
-                }
-                loaded_count += 1
-            except Exception as e:
-                print(f"Error loading session {filename}: {str(e)}")
-    
-    print(f"Loaded {loaded_count} existing sessions from disk")
+def active_session_info(session_file, user_id, start_time, frames_saved=0):
+    return {
+        'session_file': session_file,
+        'user_id': user_id,
+        'start_time': start_time,
+        'last_emotion_time': 0,
+        'emotion': None,
+        'emotion_scores': {},
+        'frames_saved': frames_saved,
+        'lock': Lock(),
+    }
 
-# load sessions at startup
+
+def load_existing_sessions():
+    """Restore unfinished sessions whose owner is known."""
+    loaded_count = 0
+    for filename in session_manager.list_sessions():
+        if not filename.startswith('session_'):
+            continue
+        session_file = os.path.join(session_manager.data_dir, filename)
+        try:
+            with open(session_file, 'r', encoding='utf-8') as file:
+                data = json.load(file)
+            user_id = data.get('user_id')
+            if type(user_id) is not int or data.get('end_time') is not None:
+                continue
+            start_time = data['start_time']
+            if isinstance(start_time, str):
+                start_time = datetime.strptime(start_time, '%Y-%m-%d %H:%M:%S').timestamp()
+            session_id = filename[len('session_'):-len('.json')]
+            active_sessions[session_id] = active_session_info(
+                session_file, user_id, float(start_time), len(data.get('frames', []))
+            )
+            loaded_count += 1
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+            print(f"Error loading session {filename}: {error}")
+    print(f"Loaded {loaded_count} active sessions from disk")
+
+
 load_existing_sessions()
+
 
 def require_auth(f):
     @wraps(f)
     def decorated(*args, **kwargs):
         user_id = verify_token()
         if not user_id:
-            return jsonify({'error': 'Authentication required'}), 401
-        return f(*args, **kwargs)
+            return jsonify({'success': False, 'error': 'Authentication required'}), 401
+        g.user_id = user_id
+        response = make_response(f(*args, **kwargs))
+        response.headers['Cache-Control'] = 'no-store'
+        return response
     return decorated
 
+
+def require_active_session(f):
+    @wraps(f)
+    def decorated(session_id):
+        session_info = active_sessions.get(session_id)
+        if session_info is None or session_info.get('user_id') != g.user_id:
+            return jsonify({'success': False, 'error': 'Session not found'}), 404
+        with session_info['lock']:
+            if active_sessions.get(session_id) is not session_info:
+                return jsonify({'success': False, 'error': 'Session not found'}), 404
+            g.session_info = session_info
+            return f(session_id)
+    return decorated
+
+
+def read_owned_session(session_id):
+    """Read a persisted session only when it belongs to the authenticated user."""
+    if not re.fullmatch(r'[A-Za-z0-9_-]+', session_id):
+        return None
+    filename = f'session_{session_id}.json'
+    try:
+        with open(os.path.join(session_manager.data_dir, filename), 'r', encoding='utf-8') as file:
+            data = json.load(file)
+        if type(data.get('user_id')) is int and data['user_id'] == g.user_id:
+            return data
+    except (OSError, ValueError, AttributeError):
+        pass
+    return None
+
+
 @app.route('/api/sessions/start', methods=['POST'])
+@require_auth
 def start_session():
     """Start a new analysis session"""
     try:
-        session_file, start_time = session_manager.create_session()
+        session_file, start_time = session_manager.create_session(g.user_id)
         session_id = os.path.basename(session_file).replace('session_', '').replace('.json', '')
         
-        # store session info
-        active_sessions[session_id] = {
-            'session_file': session_file,
-            'start_time': start_time,
-            'last_emotion_time': 0,
-            'emotion': None,
-            'emotion_scores': {},
-            'frames_saved': 0
-        }
-        
+        active_sessions[session_id] = active_session_info(session_file, g.user_id, start_time)
+
         return jsonify({
             'success': True,
             'session_id': session_id,
@@ -100,14 +138,13 @@ def start_session():
         return jsonify({'success': False, 'error': str(e)}), 500
 
 @app.route('/api/sessions/<session_id>/analyze', methods=['POST'])
+@require_auth
+@require_active_session
 def analyze_frame(session_id):
     """Analyze a frame from the frontend"""
-    if session_id not in active_sessions:
-        return jsonify({'success': False, 'error': 'Session not found'}), 404
-    
     try:
         # get session info
-        session_info = active_sessions[session_id]
+        session_info = g.session_info
         
         # get frame data from request
         if 'frame' not in request.json:
@@ -117,6 +154,15 @@ def analyze_frame(session_id):
         encoded_frame = request.json['frame'].split(',')[1] if ',' in request.json['frame'] else request.json['frame']
         nparr = np.frombuffer(base64.b64decode(encoded_frame), np.uint8)
         frame = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+        if frame is None:
+            return jsonify({'success': False, 'error': 'Invalid image data'}), 400
+
+        if 'emotion_analyzer' not in session_info:
+            session_info.update({
+                'emotion_analyzer': EmotionAnalyzer(),
+                'face_analyzer': FaceAnalyzer(),
+                'gesture_analyzer': GestureAnalyzer(),
+            })
         
         # get current time
         current_time = time.time()
@@ -126,16 +172,17 @@ def analyze_frame(session_id):
         emotion_scores = session_info['emotion_scores']
         
         if current_time - session_info['last_emotion_time'] >= 1.0:  # 1 second intervals
-            emotion, emotion_scores = emotion_analyzer.analyze(frame)
+            with emotion_inference_lock:
+                emotion, emotion_scores = session_info['emotion_analyzer'].analyze(frame)
             session_info['emotion'] = emotion
             session_info['emotion_scores'] = emotion_scores
             session_info['last_emotion_time'] = current_time
         
         # process face
-        face_frame, face_detected = face_analyzer.analyze(frame)
+        face_frame, face_detected = session_info['face_analyzer'].analyze(frame)
         
         # process gesture
-        _, gestures = gesture_analyzer.analyze(face_frame)
+        _, gestures = session_info['gesture_analyzer'].analyze(face_frame)
         
         # create response data
         response_data = {
@@ -160,14 +207,13 @@ def analyze_frame(session_id):
         return jsonify({'success': False, 'error': str(e)}), 500
 
 @app.route('/api/sessions/<session_id>/save-frame', methods=['POST'])
+@require_auth
+@require_active_session
 def save_frame(session_id):
     """Save the current frame data to the session"""
-    if session_id not in active_sessions:
-        return jsonify({'success': False, 'error': 'Session not found'}), 404
-    
     try:
         # get session info
-        session_info = active_sessions[session_id]
+        session_info = g.session_info
         
         # get data from request
         data = request.json
@@ -195,14 +241,13 @@ def save_frame(session_id):
         return jsonify({'success': False, 'error': str(e)}), 500
 
 @app.route('/api/sessions/<session_id>/end', methods=['POST'])
+@require_auth
+@require_active_session
 def end_session(session_id):
     """End an analysis session and generate a report"""
-    if session_id not in active_sessions:
-        return jsonify({'success': False, 'error': 'Session not found'}), 404
-    
     try:
         # get session info
-        session_info = active_sessions[session_id]
+        session_info = g.session_info
         
         # finalize session
         report_file = session_manager.finalize_session(
@@ -212,6 +257,12 @@ def end_session(session_id):
         
         # remove session from active sessions
         del active_sessions[session_id]
+        if 'face_analyzer' in session_info:
+            try:
+                session_info['face_analyzer'].face_mesh.close()
+                session_info['gesture_analyzer'].hands.close()
+            except Exception as error:
+                app.logger.warning('Could not close session analyzers: %s', error)
         
         return jsonify({
             'success': True,
@@ -221,6 +272,7 @@ def end_session(session_id):
         return jsonify({'success': False, 'error': str(e)}), 500
 
 @app.route('/api/sessions', methods=['GET'])
+@require_auth
 def list_sessions():
     """List all available sessions"""
     try:
@@ -230,10 +282,12 @@ def list_sessions():
         session_details = []
         for session_file in sessions:
             try:
-                with open(os.path.join(session_manager.data_dir, session_file), 'r') as f:
-                    session_data = json.load(f)
-                    
-                session_id = session_file.replace('session_', '').replace('.json', '')
+                if not session_file.startswith('session_'):
+                    continue
+                session_id = session_file[len('session_'):-len('.json')]
+                session_data = read_owned_session(session_id)
+                if session_data is None:
+                    continue
                 session_details.append({
                     'id': session_id,
                     'filename': session_file,
@@ -253,18 +307,15 @@ def list_sessions():
         return jsonify({'success': False, 'error': str(e)}), 500
 
 @app.route('/api/sessions/<session_id>', methods=['GET'])
+@require_auth
 def get_session_data(session_id):
     """Get detailed data for a specific session"""
     try:
         session_file = f"session_{session_id}.json"
-        filepath = os.path.join(session_manager.data_dir, session_file)
-        
-        if not os.path.exists(filepath):
+        session_data = read_owned_session(session_id)
+        if session_data is None:
             return jsonify({'success': False, 'error': 'Session not found'}), 404
-        
-        with open(filepath, 'r') as f:
-            session_data = json.load(f)
-        
+
         return jsonify({
             'success': True,
             'session': {
@@ -277,6 +328,7 @@ def get_session_data(session_id):
         return jsonify({'success': False, 'error': str(e)}), 500
 
 @app.route('/api/reports', methods=['GET'])
+@require_auth
 def list_reports():
     """List all available reports"""
     try:
@@ -287,23 +339,18 @@ def list_reports():
         report_details = []
         for report_file in reports:
             try:
-                # Extract report_id assuming filename format is 'report_<id>.md'
-                report_id = report_file.replace('report_', '').replace('.md', '')
+                if not report_file.startswith('report_'):
+                    continue
+                report_id = report_file[len('report_'):-len('.md')]
+                session_data = read_owned_session(report_id)
+                if session_data is None:
+                    continue
+                session_info = {
+                    'start_time': session_data.get('start_time'),
+                    'end_time': session_data.get('end_time'),
+                    'duration': session_data.get('duration')
+                }
 
-                # check if corresponding session exists (still based on JSON session file)
-                session_file = f"session_{report_id}.json"
-                session_path = os.path.join(session_manager.data_dir, session_file)
-                
-                session_info = {}
-                if os.path.exists(session_path):
-                    with open(session_path, 'r') as f:
-                        session_data = json.load(f)
-                        session_info = {
-                            'start_time': session_data.get('start_time'),
-                            'end_time': session_data.get('end_time'),
-                            'duration': session_data.get('duration')
-                        }
-                
                 report_details.append({
                     'id': report_id,
                     'filename': report_file,
@@ -321,10 +368,13 @@ def list_reports():
         return jsonify({'success': False, 'error': str(e)}), 500
 
 @app.route('/api/reports/<report_id>', methods=['GET'])
+@require_auth
 def get_report_data(report_id):
     """Get content of a specific report"""
     try:
-        # Expect the report file to have a .md extension
+        if read_owned_session(report_id) is None:
+            return jsonify({'success': False, 'error': 'Report not found'}), 404
+
         report_file = f"report_{report_id}.md"
         filepath = os.path.join(report_manager.reports_dir, report_file)
         

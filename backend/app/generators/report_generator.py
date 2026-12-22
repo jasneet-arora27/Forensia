@@ -1,12 +1,13 @@
 import os
 import json
+from collections import Counter
 from dotenv import load_dotenv
 import google.generativeai as genai
 
 class ReportGenerator:
-    def __init__(self):
+    def __init__(self, reports_dir="session_reports"):
         """Initialize the ReportGenerator"""
-        self.reports_dir = "session_reports"
+        self.reports_dir = reports_dir
         
         # create reports directory if it doesn't exist
         if not os.path.exists(self.reports_dir):
@@ -38,11 +39,6 @@ class ReportGenerator:
         Returns:
             str: Path to the saved report file, or None if generation failed
         """
-        # check if API key is available
-        if not hasattr(self, 'api_key') or not self.api_key:
-            print("Failed to initialize Gemini API. Report generation skipped.")
-            return None
-        
         # read session data
         try:
             with open(session_file, 'r') as file:
@@ -104,14 +100,27 @@ class ReportGenerator:
                 Format the report professionally with clear section headers, timestamps where relevant, and evidence-based conclusions.
                 """
             
-            # call Gemini API with the prompt and raw session data
-            model = genai.GenerativeModel('gemini-1.5-flash')
-            response = model.generate_content(f"{prompt}\n\nSession Start Time: {session_data.get('start_time')}\nSession End Time: {session_data.get('end_time')}\n\n{json.dumps(session_data)}")
-            
+            # Use Gemini when available, and preserve a descriptive report when it fails.
+            content = None
+            if self.api_key:
+                try:
+                    model = genai.GenerativeModel('gemini-3.8-flash')
+                    report_data = {key: value for key, value in session_data.items() if key != "user_id"}
+                    response = model.generate_content(
+                        f"{prompt}\n\n{json.dumps(report_data)}",
+                        request_options={"timeout": 30, "retry": None},
+                    )
+                    content = response.text.strip()
+                except Exception as error:
+                    print(f"Gemini report generation unavailable: {type(error).__name__}")
+
+            if not content:
+                content = self.build_local_report(session_data)
+
             # save the report with UTF-8 encoding to handle all Unicode characters
             # Write the raw text content to the .md file
             with open(report_file, 'w', encoding='utf-8') as file:
-                file.write(response.text)
+                file.write(content)
                 
             print(f"Report generated and saved to {report_file}")
             return report_file
@@ -119,3 +128,58 @@ class ReportGenerator:
         except Exception as e:
             print(f"Error generating report: {e}")
             return None
+    @staticmethod
+    def build_local_report(session_data):
+        """Summarize recorded observations when AI report generation is unavailable."""
+        frames = session_data.get("frames", [])
+        emotions = Counter()
+        gestures = Counter()
+        observations = []
+        for frame in frames:
+            emotion = frame.get("emotion") or {}
+            dominant = emotion.get("dominant")
+            scores = emotion.get("scores") or {}
+            if dominant:
+                emotions[dominant] += 1
+            frame_gestures = [
+                gesture.get("type") or "Unclassified"
+                for gesture in (frame.get("gestures") or [])
+            ]
+            gestures.update(frame_gestures)
+            label = dominant or "Unavailable"
+            if dominant in scores:
+                label += f" ({scores[dominant]:.1f}%)"
+            observations.append(
+                f"- {frame.get('time_str', 'Unknown time')} | {label} | "
+                f"{', '.join(frame_gestures) or 'No gestures recorded'}"
+            )
+
+        duration = session_data.get("duration")
+        duration_text = f"{duration:.1f} seconds" if duration is not None else "Unavailable"
+        lines = [
+            "# Forensia Session Report",
+            "",
+            "## Session summary",
+            "",
+            f"- Started: {session_data.get('start_time') or 'Unavailable'}",
+            f"- Ended: {session_data.get('end_time') or 'Unavailable'}",
+            f"- Duration: {duration_text}",
+            f"- Saved frames: {len(frames)}",
+            f"- Frames with emotion classifications: {sum(emotions.values())}",
+            "",
+            "## Recorded emotion classifications",
+            "",
+        ]
+        lines += [f"- {label}: {count} frame(s)" for label, count in emotions.most_common()] or ["No emotion classifications recorded."]
+        lines += ["", "## Recorded gestures", ""]
+        lines += [f"- {label}: {count} observation(s)" for label, count in gestures.most_common()] or ["No gestures recorded."]
+        lines += ["", "## Timeline of saved observations", ""]
+        lines += observations or ["No frame observations available."]
+        lines += [
+            "",
+            "## Limitations",
+            "",
+            "The report summarizes model classifications from saved frames. Scores reflect model outputs and cannot establish a person's internal emotions, credibility, or intent. The session contains only sampled observations and provides no verified interview transcript or independent evidence.",
+            "",
+        ]
+        return "\n".join(lines)

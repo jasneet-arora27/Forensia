@@ -1,6 +1,10 @@
 import json
 import os
 import jwt
+import secrets
+from pathlib import Path
+from threading import RLock
+from dotenv import load_dotenv
 from datetime import datetime, timedelta
 from werkzeug.security import generate_password_hash, check_password_hash
 from flask import Blueprint, jsonify, request
@@ -9,8 +13,30 @@ from flask import Blueprint, jsonify, request
 auth_bp = Blueprint('auth', __name__)
 
 # configuration
-SECRET_KEY = 'your-secret-key-here'  # In production, use environment variable
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+load_dotenv(BACKEND_DIR / '.env')
+
+
+def get_signing_key():
+    configured_key = os.getenv('JWT_SECRET_KEY')
+    if configured_key:
+        return configured_key
+    # Store the local development key in an ignored file across restarts.
+    key_file = BACKEND_DIR / '.env.jwt'
+    try:
+        with key_file.open('x', encoding='utf-8') as file:
+            file.write(secrets.token_hex(32))
+    except FileExistsError:
+        pass
+    key = key_file.read_text(encoding='utf-8').strip()
+    if not key:
+        raise RuntimeError('JWT signing key is empty')
+    return key
+
+
+SECRET_KEY = get_signing_key()
 USERS_FILE = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'data', 'users.json')
+users_lock = RLock()
 
 def init_users_file():
     """Initialize users.json if it doesn't exist"""
@@ -22,14 +48,16 @@ def init_users_file():
 
 def load_users():
     """Load users from JSON file"""
-    init_users_file()
-    with open(USERS_FILE, 'r') as f:
-        return json.load(f)
+    with users_lock:
+        init_users_file()
+        with open(USERS_FILE, 'r') as f:
+            return json.load(f)
 
 def save_users(users_data):
     """Save users to JSON file"""
-    with open(USERS_FILE, 'w') as f:
-        json.dump(users_data, f, indent=4)
+    with users_lock:
+        with open(USERS_FILE, 'w') as f:
+            json.dump(users_data, f, indent=4)
 
 def generate_token(user_id):
     """Generate JWT token"""
@@ -47,24 +75,25 @@ def signup():
     if not data or not data.get('email') or not data.get('password'):
         return jsonify({'error': 'Missing email or password'}), 400
     
-    users_data = load_users()
-    
-    # check if user already exists
-    if any(user['email'] == data['email'] for user in users_data['users']):
-        return jsonify({'error': 'User already exists'}), 409
-    
-    # create new user
-    new_user = {
-        'id': len(users_data['users']) + 1,
-        'email': data['email'],
-        'name': data.get('name', ''),  # Add name field with empty string as default
-        'password': generate_password_hash(data['password']),
-        'created_at': datetime.utcnow().isoformat()
-    }
-    
-    users_data['users'].append(new_user)
-    save_users(users_data)
-    
+    with users_lock:
+        users_data = load_users()
+
+        # check if user already exists
+        if any(user['email'] == data['email'] for user in users_data['users']):
+            return jsonify({'error': 'User already exists'}), 409
+
+        # create new user
+        new_user = {
+            'id': max((user['id'] for user in users_data['users']), default=0) + 1,
+            'email': data['email'],
+            'name': data.get('name', ''),  # Add name field with empty string as default
+            'password': generate_password_hash(data['password']),
+            'created_at': datetime.utcnow().isoformat()
+        }
+
+        users_data['users'].append(new_user)
+        save_users(users_data)
+
     token = generate_token(new_user['id'])
     return jsonify({
         'message': 'User created successfully',
@@ -110,8 +139,11 @@ def verify_token():
     
     token = auth_header.split(' ')[1]
     try:
-        payload = jwt.decode(token, SECRET_KEY, algorithms=['HS256'])
-        return payload['user_id']
+        payload = jwt.decode(token, SECRET_KEY, algorithms=['HS256'], options={'require': ['exp', 'user_id']})
+        user_id = payload['user_id']
+        if type(user_id) is int and any(user['id'] == user_id for user in load_users()['users']):
+            return user_id
+        return None
     except jwt.ExpiredSignatureError:
         return None
     except jwt.InvalidTokenError:

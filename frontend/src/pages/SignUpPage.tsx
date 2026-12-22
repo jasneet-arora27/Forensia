@@ -1,5 +1,6 @@
 import React, { useState } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { Link, useNavigate, useLocation } from "react-router-dom";
+import { setAuthToken } from "../services/auth";
 import videoSrc from "../assets/videos/b11.mp4";
 
 const SignUpPage: React.FC = () => {
@@ -8,6 +9,8 @@ const SignUpPage: React.FC = () => {
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   const navigate = useNavigate();
+  const location = useLocation();
+  const destination = location.state?.from || "/";
 
   const handleSignup = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -25,8 +28,8 @@ const SignUpPage: React.FC = () => {
       const data = await response.json();
 
       if (response.ok) {
-        console.log("Signup successful:", data);
-        navigate("/login"); // Redirect to login after successful sign-up
+        setAuthToken(data.token);
+        navigate(destination, { replace: true });
       } else {
         console.error("Signup failed:", data);
         setError(data.error || "Signup failed.");
@@ -119,7 +122,7 @@ const SignUpPage: React.FC = () => {
           <p className="text-gray-400">
             Already have an account?{" "}
             <Link
-              to="/login"
+              to="/login" state={location.state}
               className="text-cyan-400 hover:underline font-semibold"
             >
               Log In

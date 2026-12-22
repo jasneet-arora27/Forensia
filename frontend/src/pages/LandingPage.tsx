@@ -1,3 +1,4 @@
+import { authFetch } from "../services/auth";
 import { useNavigate } from "react-router-dom";
 import { Shield, Brain, Video as VideoIcon, ChevronDown, Users, Activity, Clock, Star, BarChart, Calendar, TrendingUp, AlertCircle, CheckCircle } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -560,7 +561,7 @@ type Report = {
 // getReports function
 export async function getReports() {
   try {
-    const response = await fetch(`${API_URL}/reports`);
+    const response = await authFetch(`${API_URL}/reports`);
 
     if (!response.ok) {
       console.error(`Error fetching reports: ${response.status}`);

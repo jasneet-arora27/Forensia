@@ -190,16 +190,16 @@ const ResultsPage: React.FC = () => {
               <div className="lg:col-span-1 overflow-auto max-h-[70vh]">
                 <h2 className="text-xl font-semibold mb-4">
                   {activeTab === "sessions"
-                    ? "Available Sessions"
-                    : "Generated Reports"}
+                    ? "Your Sessions"
+                    : "Your Reports"}
                 </h2>
 
                 {activeTab === "sessions" && sessions.length === 0 && (
-                  <p>No sessions found.</p>
+                  <p>No sessions saved for your account yet.</p>
                 )}
 
                 {activeTab === "reports" && reports.length === 0 && (
-                  <p>No reports found.</p>
+                  <p>No reports generated for your account yet.</p>
                 )}
 
                 {activeTab === "sessions" && (
@@ -214,7 +214,7 @@ const ResultsPage: React.FC = () => {
                         }`}
                         onClick={() => viewDetails(session.id)}
                       >
-                        <div className="font-medium">Session {session.id}</div>
+                        <div className="font-medium truncate" title={session.id}>Session {session.id}</div>
                         <div className="text-sm text-gray-300">
                           {session.start_time
                             ? formatDate(session.start_time)
@@ -240,7 +240,7 @@ const ResultsPage: React.FC = () => {
                         }`}
                         onClick={() => viewDetails(report.id)}
                       >
-                        <div className="font-medium">Report {report.id}</div>
+                        <div className="font-medium truncate" title={report.id}>Report {report.id}</div>
                         {report.session_info?.start_time && (
                           <div className="text-sm text-gray-300">
                             {formatDate(report.session_info.start_time)}

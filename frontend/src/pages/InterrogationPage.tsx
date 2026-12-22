@@ -1,4 +1,5 @@
 import React, { useRef, useState, useEffect } from "react";
+import { authFetch, getAuthToken } from "../services/auth";
 import Navbar from "../components/Navbar";
 import Footer from "../components/Footer";
 import Background from "../components/Background";
@@ -16,14 +17,18 @@ const InterrogationPage: React.FC = () => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [analyzing, setAnalyzing] = useState(false);
+  const [finalizing, setFinalizing] = useState(false);
   const [emotion, setEmotion] = useState<EmotionData | null>(null);
-  const [faceDetected, setFaceDetected] = useState(false);
+  const [faceDetected, setFaceDetected] = useState<boolean | null>(null);
   const [framesSaved, setFramesSaved] = useState(0);
-  const [analysisLoop, setAnalysisLoop] = useState<number | null>(null);
+  const activeSessionRef = useRef<string | null>(null);
+  const sessionTokenRef = useRef<string | null>(null);
+  const stopCaptureRef = useRef<(() => void) | null>(null);
+  const pendingSaveRef = useRef<Promise<void> | null>(null);
   const [serverStatus, setServerStatus] = useState<
     "checking" | "online" | "offline"
   >("checking");
-  const [errorMessage] = useState<string | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [gestures, setGestures] = useState<GestureData[]>([]);
 
   // Check server connection on component mount
@@ -34,7 +39,7 @@ const InterrogationPage: React.FC = () => {
   const checkServerConnection = async () => {
     try {
       // Simple fetch to check if server is reachable
-      const response = await fetch("http://localhost:5000/api/sessions", {
+      const response = await authFetch("http://localhost:5000/api/sessions", {
         method: "GET",
         headers: {
           Accept: "application/json",
@@ -61,7 +66,7 @@ const InterrogationPage: React.FC = () => {
       await checkServerConnection();
 
       // After rechecking, get the latest status directly from the server
-      const response = await fetch("http://localhost:5000/api/sessions", {
+      const response = await authFetch("http://localhost:5000/api/sessions", {
         method: "GET",
         headers: {
           Accept: "application/json",
@@ -79,9 +84,12 @@ const InterrogationPage: React.FC = () => {
     try {
       const result = await startSession();
       if (result.success) {
+        activeSessionRef.current = result.session_id;
+        sessionTokenRef.current = getAuthToken();
         setSessionId(result.session_id);
+        setFaceDetected(null);
+        setErrorMessage(null);
         setAnalyzing(true);
-        startVideoCapture();
       } else {
         alert("Failed to start session: " + result.error);
       }
@@ -91,129 +99,131 @@ const InterrogationPage: React.FC = () => {
     }
   };
 
-  // End the current session
+  // Stop capture immediately, then finalize the session and generate its report.
   const endAnalysis = async () => {
-    if (sessionId) {
-      try {
-        const result = await endSession(sessionId);
-        if (result.success) {
-          setAnalyzing(false);
-          setSessionId(null);
-          setEmotion(null);
-          setFramesSaved(0);
-          stopVideoCapture();
+    if (!sessionId || finalizing) return;
 
-          if (result.report) {
-            alert(`Session ended and report generated: ${result.report}`);
-          }
-        }
-      } catch (error) {
-        console.error("Error ending session:", error);
-        alert("Error connecting to the server");
+    stopCaptureRef.current?.();
+    setAnalyzing(false);
+    setFinalizing(true);
+    setFaceDetected(null);
+    setEmotion(null);
+    setErrorMessage(null);
+    activeSessionRef.current = null;
+
+    try {
+      await pendingSaveRef.current;
+      const result = await endSession(sessionId);
+      if (!result.success) throw new Error(result.error || "Unable to finalize session");
+
+      setSessionId(null);
+      setFramesSaved(0);
+      if (result.report) {
+        alert(`Session ended and report generated: ${result.report}. Open Results > Reports to view it.`);
+      } else {
+        setErrorMessage("Session ended without a report. Save at least one frame during analysis to generate a report.");
       }
+    } catch (error) {
+      activeSessionRef.current = sessionId;
+      setErrorMessage(`Analysis stopped, but session finalization failed: ${String(error)}. Retry ending the session.`);
+    } finally {
+      setFinalizing(false);
     }
   };
 
-  // Clean up on component unmount
+  // Finalize a session if the user leaves the page.
   useEffect(() => {
     return () => {
-      if (analyzing && sessionId) {
-        endAnalysis();
-      }
-      if (analysisLoop) {
-        cancelAnimationFrame(analysisLoop);
+      const id = activeSessionRef.current;
+      if (id) {
+        activeSessionRef.current = null;
+        void endSession(id, sessionTokenRef.current).catch(console.error);
       }
     };
-  }, [analyzing, sessionId, analysisLoop]);
+  }, []);
 
-  // Start video capture
-  const startVideoCapture = async () => {
-    try {
-      console.log("Starting video capture");
+  // Start the camera and analysis only after the session state is committed.
+  useEffect(() => {
+    if (!analyzing || !sessionId) return;
 
-      // Request higher quality video for better face detection
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          width: { ideal: 1280 },
-          height: { ideal: 720 },
-          facingMode: "user",
-        },
-      });
+    let cancelled = false;
+    let stream: MediaStream | undefined;
+    let timer: number | undefined;
+    const video = videoRef.current;
 
-      if (!videoRef.current) {
-        throw new Error("Video element not available");
-      }
-
-      console.log("Camera stream obtained");
-      videoRef.current.srcObject = stream;
-
-      // Make sure video is ready before starting analysis
-      await new Promise<void>((resolve, reject) => {
-        if (!videoRef.current) {
-          return reject("Video element not available");
-        }
-
-        const timeoutId = setTimeout(() => {
-          reject("Video initialization timed out");
-        }, 10000);
-
-        videoRef.current.onloadedmetadata = () => {
-          if (!videoRef.current) {
-            clearTimeout(timeoutId);
-            return reject("Video element not available after metadata loaded");
+    const analyzeNextFrame = async () => {
+      if (cancelled) return;
+      const frame = captureCurrentFrame();
+      if (frame) {
+        try {
+          const result = await analyzeFrame(sessionId, frame);
+          if (cancelled) return;
+          if (result.success) {
+            setEmotion(result.emotion);
+            setFaceDetected(result.face_detected);
+            setGestures(result.gestures);
+            setErrorMessage(null);
+          } else {
+            setFaceDetected(null);
+            setEmotion(null);
+            setErrorMessage(`Frame analysis failed: ${result.error}`);
           }
+        } catch (error) {
+          if (cancelled) return;
+          setFaceDetected(null);
+          setEmotion(null);
+          setErrorMessage(`Frame analysis failed: ${String(error)}`);
+        }
+      }
+      if (!cancelled) timer = window.setTimeout(analyzeNextFrame, 1500);
+    };
 
-          videoRef.current
-            .play()
-            .then(() => {
-              clearTimeout(timeoutId);
-              console.log(
-                "Video started with dimensions:",
-                videoRef.current?.videoWidth,
-                videoRef.current?.videoHeight
-              );
-              // Wait a moment to ensure video is really playing
-              setTimeout(resolve, 500);
-            })
-            .catch((err) => {
-              clearTimeout(timeoutId);
-              console.error("Failed to play video:", err);
-              reject(err);
-            });
-        };
-      });
+    const startCamera = async () => {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+            facingMode: "user",
+          },
+        });
+        if (cancelled) {
+          stream.getTracks().forEach(track => track.stop());
+          return;
+        }
+        if (!video) throw new Error("Video element not available");
+        video.srcObject = stream;
+        await video.play();
+        if (!cancelled) void analyzeNextFrame();
+      } catch (error) {
+        if (cancelled) return;
+        setErrorMessage(`Camera initialization failed: ${String(error)}`);
+        setFaceDetected(null);
+        stream?.getTracks().forEach(track => track.stop());
+      }
+    };
 
-      console.log("Video playing, starting analysis loop");
-      // Start the analysis loop
-      analyzeVideoFrame();
-    } catch (err) {
-      console.error("Error accessing camera:", err);
-      alert(
-        `Failed to access camera: ${
-          err instanceof Error ? err.message : String(err)
-        }`
-      );
-      setAnalyzing(false);
-    }
-  };
-
-  // Stop video capture
-  const stopVideoCapture = () => {
-    if (videoRef.current && videoRef.current.srcObject) {
-      const stream = videoRef.current.srcObject as MediaStream;
-      const tracks = stream.getTracks();
-      tracks.forEach((track) => track.stop());
-    }
-
-    if (analysisLoop) {
-      cancelAnimationFrame(analysisLoop);
-      setAnalysisLoop(null);
-    }
-  };
+    const stopCapture = () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      stream?.getTracks().forEach(track => track.stop());
+      if (video && video.srcObject === stream) {
+        video.pause();
+        video.srcObject = null;
+      }
+    };
+    stopCaptureRef.current = stopCapture;
+    void startCamera();
+    return () => {
+      stopCapture();
+      if (stopCaptureRef.current === stopCapture) stopCaptureRef.current = null;
+    };
+  }, [analyzing, sessionId]);
 
   const captureCurrentFrame = (): string | null => {
     if (!videoRef.current || !canvasRef.current) return null;
     const video = videoRef.current;
+    if (video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA || !video.videoWidth || !video.videoHeight) return null;
     const canvas = canvasRef.current;
     const context = canvas.getContext("2d");
     if (!context) return null;
@@ -229,69 +239,44 @@ const InterrogationPage: React.FC = () => {
     return canvas.toDataURL("image/jpeg", 0.9);
   };
 
-  const analyzeVideoFrame = () => {
-    if (!analyzing || !sessionId) return;
-
-    const frameData = captureCurrentFrame();
-    if (!frameData) return;
-
-    const doAnalysis = async () => {
-      try {
-        const result = await analyzeFrame(sessionId!, frameData);
-        if (result.success) {
-          setEmotion(result.emotion);
-          setFaceDetected(result.face_detected);
-          setEmotion(result.emotion);
-          setGestures(result.gestures);
-          setGestures(result.gestures);
-        } else {
-          console.error("Analysis failed:", result.error);
-        }
-      } catch (error) {
-        console.error("Error during frame analysis:", error);
-      }
-    };
-
-    doAnalysis();
-
-    setTimeout(() => {
-      if (analyzing) {
-        const loop = requestAnimationFrame(analyzeVideoFrame);
-        setAnalysisLoop(loop);
-      }
-    }, 1500);
-  };
-
   // ✅ Updated function with image saving
   const saveCurrentFrame = async () => {
-    if (!analyzing || !sessionId) return;
+    if (!analyzing || !sessionId || pendingSaveRef.current) return;
     const frameData = captureCurrentFrame();
     if (!frameData) return;
 
 
-    try {
-      const analysisResult = await analyzeFrame(sessionId, frameData);
-      if (analysisResult.success) {
-        const analysisData = {
-          emotion: analysisResult.emotion,
-          gestures: analysisResult.gestures,
-          timestamp: Date.now() / 1000,
-          face_detected: analysisResult.face_detected,
-          time_str: new Date().toISOString(),
-          image: frameData, // ✅ include image in saved data
-        };
-        const result = await saveFrame(sessionId, analysisData);
-        if (result.success) {
-          setFramesSaved((prev) => prev + 1);
-          console.log("✅ Frame saved:", result);
+    const save = async () => {
+      try {
+        const analysisResult = await analyzeFrame(sessionId, frameData);
+        if (analysisResult.success) {
+          const analysisData = {
+            emotion: analysisResult.emotion,
+            gestures: analysisResult.gestures,
+            timestamp: Date.now() / 1000,
+            face_detected: analysisResult.face_detected,
+            time_str: new Date().toISOString(),
+            image: frameData, // ✅ include image in saved data
+          };
+          const result = await saveFrame(sessionId, analysisData);
+          if (result.success) {
+            setFramesSaved((prev) => prev + 1);
+            console.log("✅ Frame saved:", result);
+          } else {
+            console.error("Error saving frame:", result.error);
+          }
         } else {
-          console.error("Error saving frame:", result.error);
+          console.error("Analysis failed:", analysisResult.error);
         }
-      } else {
-        console.error("Analysis failed:", analysisResult.error);
+      } catch (error) {
+        console.error("Error in saveCurrentFrame:", error);
       }
-    } catch (error) {
-      console.error("Error in saveCurrentFrame:", error);
+    };
+    pendingSaveRef.current = save();
+    try {
+      await pendingSaveRef.current;
+    } finally {
+      pendingSaveRef.current = null;
     }
   };
 
@@ -357,15 +342,15 @@ const InterrogationPage: React.FC = () => {
           {/* Controls */}
           <div className="flex justify-center gap-4 mb-6">
             <button
-              onClick={analyzing ? endAnalysis : startAnalysis}
+              onClick={sessionId ? endAnalysis : startAnalysis}
               className={`px-4 py-2 rounded font-medium transition-colors ${
                 analyzing
                   ? "bg-red-600 hover:bg-red-700"
                   : "bg-blue-600 hover:bg-blue-700"
               } disabled:opacity-50 disabled:cursor-not-allowed`}
-              disabled={serverStatus !== "online" && !analyzing}
+              disabled={finalizing || (serverStatus !== "online" && !sessionId)}
             >
-              {analyzing ? "Stop Analysis" : "Start Analysis"}
+              {finalizing ? "Finalizing session..." : analyzing ? "Stop Analysis" : sessionId ? "Retry ending session" : "Start Analysis"}
             </button>
 
             <button
@@ -422,14 +407,14 @@ const InterrogationPage: React.FC = () => {
               <div className="space-y-2">
                 <div className="flex justify-between">
                   <span>Session ID:</span>
-                  <span className="font-mono">{sessionId || "N/A"}</span>
+                  <span className="ml-3 min-w-0 truncate font-mono" title={sessionId || undefined}>{sessionId || "N/A"}</span>
                 </div>
                 <div className="flex justify-between">
                   <span>Status:</span>
                   <span
                     className={analyzing ? "text-green-400" : "text-gray-400"}
                   >
-                    {analyzing ? "Active" : "Inactive"}
+                    {finalizing ? "Finalizing" : analyzing ? "Active" : "Inactive"}
                   </span>
                 </div>
                 <div className="flex justify-between">
@@ -437,7 +422,7 @@ const InterrogationPage: React.FC = () => {
                   <span
                     className={faceDetected ? "text-green-400" : "text-red-400"}
                   >
-                    {faceDetected ? "Yes" : "No"}
+                    {faceDetected === null ? (analyzing ? "Waiting for frames" : "N/A") : faceDetected ? "Yes" : "No"}
                   </span>
                 </div>
                 <div className="flex justify-between">
@@ -463,7 +448,7 @@ const InterrogationPage: React.FC = () => {
           </div>
 
           {/* Face Detection Guidance */}
-          {!faceDetected && analyzing && (
+          {faceDetected === false && analyzing && (
             <div className="mt-4">
               <div className="p-3 bg-yellow-600 rounded text-white">
                 <h3 className="font-bold mb-1">No face detected</h3>

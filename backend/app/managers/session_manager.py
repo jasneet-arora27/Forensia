@@ -1,6 +1,8 @@
 import os
 import json
 import time
+import tempfile
+from uuid import uuid4
 from datetime import datetime
 from app.managers.report_manager import ReportManager  # use absolute import
 
@@ -14,28 +16,46 @@ class SessionManager:
         if not os.path.exists(self.data_dir):
             os.makedirs(self.data_dir)
     
-    def create_session(self):
+    def create_session(self, user_id=None):
         """Create a new session and return the session file path"""
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        session_file = os.path.join(self.data_dir, f"session_{timestamp}.json")
+        start_time = time.time()
+        timestamp = datetime.fromtimestamp(start_time).strftime("%Y%m%d_%H%M%S")
+        session_file = os.path.join(self.data_dir, f"session_{timestamp}_{uuid4().hex}.json")
         
         # initialize session data
         session_data = {
-            "start_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "start_time": datetime.fromtimestamp(start_time).strftime("%Y-%m-%d %H:%M:%S"),
+            "user_id": user_id,
             "end_time": None,
             "duration": None,
             "frames": []
         }
         
         # write initial session file
-        with open(session_file, 'w') as file:
-            json.dump(session_data, file, indent=4)
+        self._write_session_data(session_file, session_data)
         
         print(f"Session started at: {session_data['start_time']}")
         print(f"Session file created: {session_file}")
         
-        return session_file, time.time()
+        return session_file, start_time
     
+    @staticmethod
+    def _write_session_data(session_file, session_data):
+        # Readers see either the previous or the complete new session data.
+        with tempfile.NamedTemporaryFile(
+            mode='w', encoding='utf-8', dir=os.path.dirname(session_file),
+            suffix='.tmp', delete=False
+        ) as file:
+            temporary_path = file.name
+            try:
+                json.dump(session_data, file, indent=4)
+                file.close()
+                os.replace(temporary_path, session_file)
+            finally:
+                if os.path.exists(temporary_path):
+                    file.close()
+                    os.remove(temporary_path)
+
     def save_frame_data(self, session_file, timestamp, emotion, emotion_scores, gestures):
         """Save current frame data to the session file"""
         # read current session file
@@ -68,8 +88,7 @@ class SessionManager:
         session_data["frames"].append(frame_data)
         
         # write updated data back to file
-        with open(session_file, 'w') as file:
-            json.dump(session_data, file, indent=4)
+        self._write_session_data(session_file, session_data)
         
         print(f"Saved frame at {time_str} to {session_file}")
         
@@ -92,8 +111,7 @@ class SessionManager:
         session_data["duration"] = duration
         
         # write updated data back to file
-        with open(session_file, 'w') as file:
-            json.dump(session_data, file, indent=4)
+        self._write_session_data(session_file, session_data)
             
         print(f"Session completed and saved to {session_file}")
         print(f"Session duration: {int(duration // 60):02d}:{int(duration % 60):02d}")

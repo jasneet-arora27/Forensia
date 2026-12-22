@@ -1,5 +1,6 @@
 import React, { useState } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { Link, useNavigate, useLocation } from "react-router-dom";
+import { setAuthToken } from "../services/auth";
 import videoSrc from "../assets/videos/b11.mp4";
 
 const LoginPage = () => {
@@ -7,6 +8,8 @@ const LoginPage = () => {
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   const navigate = useNavigate();
+  const location = useLocation();
+  const destination = location.state?.from || "/";
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -25,8 +28,8 @@ const LoginPage = () => {
 
       if (response.ok) {
         // Store token in localStorage
-        localStorage.setItem("token", data.token);
-        navigate("/"); // Navigate to landing page after successful login
+        setAuthToken(data.token);
+        navigate(destination, { replace: true });
       } else {
         setError(data.error || "Invalid email or password");
       }
@@ -97,7 +100,7 @@ const LoginPage = () => {
         <p className="text-center mt-6 text-sm text-gray-400">
           Don't have an account?{" "}
           <Link
-            to="/signup"
+            to="/signup" state={location.state}
             className="text-cyan-400 hover:underline font-semibold"
           >
             Sign Up
